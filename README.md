@@ -10,7 +10,8 @@ How it works:
 - The cube geometry (facelets, face turns, whole-cube rotations and mirrors) is derived from 3D coordinates.
 - A Kociemba-style two-phase search, run on six versions of each cube (three axis orientations, each also inverted).
 - Phase 1 is pruned by a table over 64430 flip-slice symmetry classes x 2187 twists, built at start-up (exact up
-  to distance 9), looked up along all three axes, so the other two axes bound the total length as well.
+  to distance 8), looked up along all three axes, so the other two axes bound the total length as well.
+- A corner table (2768 corner-permutation symmetry classes x 2187 twists, exact) bounds the total length too.
 - Every scramble has at most 18 moves, so after a short unbounded search the main search caps the length at 18
   and keeps tightening it.
 - The search stops on a fixed node budget, never on the clock, so two runs write the same bytes.

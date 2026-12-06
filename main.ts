@@ -11,7 +11,7 @@ import { join } from 'node:path';
 
 const INPUT = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const TOTAL_BUDGET = 30_000_000; // search nodes for the whole set: a fixed amount of work, never a clock
+const TOTAL_BUDGET = 35_000_000; // search nodes for the whole set: a fixed amount of work, never a clock
 const WARM_SHARE = 0.2;          // the share of each cube's nodes the first, unbounded search gets
 
 // ---------------------------------------------------------------- geometry
@@ -230,8 +230,9 @@ const ES = bfs(N_PERM8, N_PERM4, epMove, spMove, 10, 0);                        
 
 // ---------------------------------------------------------------- the big phase-1 table
 // Phase-1 distance over (flip, slice, twist), reduced by the 16 symmetries that keep the U-D axis (4 spins about
-// it, U-D upside down, left-right mirror): 64430 flip-slice classes x 2187 twists. Exact up to distance 9, found by
-// a forward search from the subgroup; everything the search does not reach is at least 10 and is stored as 10.
+// it, U-D upside down, left-right mirror): 64430 flip-slice classes x 2187 twists. Exact up to distance 8, found by
+// a forward search from the subgroup; everything the search does not reach is at least 9 and is stored as 9
+// (one level less than the whole table: it builds several times faster and prunes almost as well).
 const SYMS = [];
 {
   const mats = [];
@@ -253,7 +254,9 @@ const SYMS = [];
       const k = EF.findIndex((e) => e[0] === g || e[1] === g);
       ep[i] = k; ea[i] = EF[k][0] === g ? 0 : 1;
     }
-    SYMS.push({ M, apply, ep, ea });
+    const cpos = new Int8Array(8);
+    for (let i = 0; i < 8; i++) { const g = fmap[CF[i][0]]; cpos[i] = CF.findIndex((c) => c.includes(g)); }
+    SYMS.push({ M, apply, ep, ea, cpos });
   }
   const same = (a, b) => a.every((row, i) => row.every((x, j) => x === b[i][j]));
   const tr = (a) => [0, 1, 2].map((i) => [0, 1, 2].map((j) => a[j][i]));
@@ -311,9 +314,10 @@ for (let fs = 0; fs < N_FS; fs++) {
   FS_STAB.push(stab.length ? stab : null);
 }
 const N_FSC = FS_REP.length;
+const BIG_CAP = 9; // distances up to 8 are exact; every state the forward search does not reach is stored as 9
 // Built inside a function so the engine optimizes the hot loop (top-level code runs far slower).
 function buildBig() {
-  const big = new Uint8Array(N_FSC * N_TWIST).fill(10);
+  const big = new Uint8Array(N_FSC * N_TWIST).fill(BIG_CAP);
   const rep = Uint32Array.from(FS_REP);
   // Stabilizer symmetries flattened: class c's list is STAB_LIST[STAB_AT[c] .. STAB_AT[c + 1]).
   const stabAt = new Uint32Array(N_FSC + 1), stabList = [];
@@ -324,9 +328,9 @@ function buildBig() {
   const c0 = FS_CLASS[SLICE_SOLVED * 2048];
   const s0 = c0 * N_TWIST + TWC[FS_SYM[SLICE_SOLVED * 2048]];
   big[s0] = 0; frontier[size++] = s0;
-  for (let k = stabAt[c0]; k < stabAt[c0 + 1]; k++) { const j = c0 * N_TWIST + TWC[stab[k]]; if (big[j] === 10) { big[j] = 0; frontier[size++] = j; } }
-  for (let d = 0; d < 9; d++) {
-    const keep = d + 1 < 9;
+  for (let k = stabAt[c0]; k < stabAt[c0 + 1]; k++) { const j = c0 * N_TWIST + TWC[stab[k]]; if (big[j] === BIG_CAP) { big[j] = 0; frontier[size++] = j; } }
+  for (let d = 0; d < BIG_CAP - 1; d++) {
+    const keep = d + 1 < BIG_CAP - 1;
     let next = new Uint32Array(keep ? Math.max(64, size * 16) : 0), nsize = 0;
     for (let k = 0; k < size; k++) {
       const idx = frontier[k];
@@ -337,7 +341,7 @@ function buildBig() {
         const nc = FS_CLASS[nfs];
         const ntc = TWC[twistMove[t * 18 + m] * N_SYM + FS_SYM[nfs]];
         const j = nc * N_TWIST + ntc;
-        if (big[j] !== 10) continue;
+        if (big[j] !== BIG_CAP) continue;
         big[j] = d + 1;
         if (keep) {
           if (nsize === next.length) { const b = new Uint32Array(next.length * 2); b.set(next); next = b; }
@@ -345,7 +349,7 @@ function buildBig() {
         }
         for (let q = stabAt[nc], e = stabAt[nc + 1]; q < e; q++) {
           const j2 = nc * N_TWIST + TWC[ntc * N_SYM + stab[q]];
-          if (big[j2] !== 10) continue;
+          if (big[j2] !== BIG_CAP) continue;
           big[j2] = d + 1;
           if (keep) {
             if (nsize === next.length) { const b = new Uint32Array(next.length * 2); b.set(next); next = b; }
@@ -359,10 +363,64 @@ function buildBig() {
   return big;
 }
 const BIG = buildBig();
-// The phase-1 distance (exact below 10) of a cube with this twist, flip and slice.
+// The phase-1 distance (exact below 9) of a cube with this twist, flip and slice.
 // FS_KEY packs a flip-slice value's class offset into BIG and its symmetry: one read instead of two.
 const FS_KEY = (() => { const a = new Uint32Array(N_FS); for (let fs = 0; fs < N_FS; fs++) a[fs] = ((FS_CLASS[fs] * N_TWIST) << 4 | FS_SYM[fs]) >>> 0; return a; })();
 const p1dist = (t, f, sl) => { const k = FS_KEY[(sl << 11) | f]; return BIG[(k >>> 4) + TWC[(t << 4) | (k & 15)]]; };
+
+// ---------------------------------------------------------------- the corner table
+// Distance to solved of the corners alone (permutation x twist), the whole cube's distance being at least that: the
+// permutations are reduced by the same 16 symmetries to 2768 classes, 2768 x 2187 entries, every distance exact.
+function conjCorners(cp, s) {
+  const a = permFromIndex(cp, 8), pos = SYMS[s].cpos, b = new Array(8);
+  for (let i = 0; i < 8; i++) b[pos[i]] = pos[a[i]];
+  return permIndex(b, 8);
+}
+const CP_CLASS = new Uint16Array(N_PERM8).fill(65535);
+const CP_SYM = new Uint8Array(N_PERM8);
+const CP_REP = [], CP_STAB = [];
+for (let cp = 0; cp < N_PERM8; cp++) {
+  if (CP_CLASS[cp] !== 65535) continue;
+  const c = CP_REP.length;
+  CP_REP.push(cp);
+  const stab = [];
+  for (let s = 0; s < N_SYM; s++) {
+    const r = conjCorners(cp, s);
+    if (r === cp && s !== 0) stab.push(s);
+    if (CP_CLASS[r] === 65535) { CP_CLASS[r] = c; CP_SYM[r] = SYMS[s].inv; }
+  }
+  CP_STAB.push(stab);
+}
+const N_CPC = CP_REP.length;
+function buildCorners() {
+  const t = new Uint8Array(N_CPC * N_TWIST).fill(255);
+  const rep = Uint16Array.from(CP_REP);
+  let frontier = new Uint32Array(64), size = 0;
+  const set = (j, d, list) => { if (t[j] !== 255) return list; t[j] = d; if (size === list.length) { const b = new Uint32Array(list.length * 2); b.set(list); list = b; } list[size++] = j; return list; };
+  const c0 = CP_CLASS[0];
+  frontier = set(c0 * N_TWIST + TWC[CP_SYM[0]], 0, frontier);
+  for (const s of CP_STAB[c0]) frontier = set(c0 * N_TWIST + TWC[s], 0, frontier);
+  for (let d = 0; size > 0; d++) {
+    const cur = frontier, n = size;
+    let next = new Uint32Array(Math.max(64, n * 8)); size = 0;
+    for (let k = 0; k < n; k++) {
+      const idx = cur[k], c = (idx / N_TWIST) | 0, tw = idx - c * N_TWIST, cp = rep[c];
+      for (let m = 0; m < 18; m++) {
+        const ncp = cpMove[cp * 18 + m];
+        const nc = CP_CLASS[ncp], ntc = TWC[twistMove[tw * 18 + m] * N_SYM + CP_SYM[ncp]];
+        const j = nc * N_TWIST + ntc;
+        if (t[j] !== 255) continue;
+        next = set(j, d + 1, next);
+        for (const s of CP_STAB[nc]) next = set(nc * N_TWIST + TWC[ntc * N_SYM + s], d + 1, next);
+      }
+    }
+    frontier = next;
+  }
+  return t;
+}
+const CORNERS_DIST = buildCorners();
+const CP_KEY = (() => { const a = new Uint32Array(N_PERM8); for (let cp = 0; cp < N_PERM8; cp++) a[cp] = (CP_CLASS[cp] * N_TWIST) << 4 | CP_SYM[cp]; return a; })();
+const cdist = (cp, t) => { const k = CP_KEY[cp]; return CORNERS_DIST[(k >>> 4) + TWC[(t << 4) | (k & 15)]]; };
 
 // ---------------------------------------------------------------- search
 let nodes = 0, budget = 0, maxLen = 0, bestLen = 0, bestPath = null, bestVariant = -1;
@@ -410,7 +468,7 @@ function startPhase2(d1, ss, lastFace) {
 // Phase 1 for the variant's own axis. (a1t, a1f, a1s) and (a2t, a2f, a2s) are the same cube's phase-1 coordinates
 // seen along the other two axes: each one's phase-1 distance is also a lower bound on the moves the whole solution
 // still needs, so they prune against the total length bound.
-function phase1(tw, fl, ss, a1t, a1f, a1s, a2t, a2f, a2s, depth, togo, lastFace) {
+function phase1(tw, fl, ss, cp, a1t, a1f, a1s, a2t, a2f, a2s, depth, togo, lastFace) {
   const rest = maxLen - depth - 1;
   for (let f = 0; f < 6; f++) {
     if (f === lastFace || f === lastFace - 3) continue;
@@ -420,17 +478,20 @@ function phase1(tw, fl, ss, a1t, a1f, a1s, a2t, a2f, a2s, depth, togo, lastFace)
       const sl = (nss / 24) | 0;
       const left = togo - 1;
       if (TS[nt * 495 + sl] > left || FS[nf * 495 + sl] > left || p1dist(nt, nf, sl) > left) continue;
+      const ncp = cpMove[cp * 18 + m];
+      if (cdist(ncp, nt) > rest) continue;
       const m1 = AXIS1[m], m2 = AXIS2[m];
       const bt = twistMove[a1t * 18 + m1], bf = flipMove[a1f * 18 + m1], bs = sliceMove[a1s * 18 + m1];
-      if (TS[bt * 495 + bs] > rest || FS[bf * 495 + bs] > rest || p1dist(bt, bf, bs) > rest) continue;
+      // No bound reaches 10, so with 10 or more moves to spare the other axes cannot prune: skip their lookups.
+      if (rest < 10 && (TS[bt * 495 + bs] > rest || FS[bf * 495 + bs] > rest || p1dist(bt, bf, bs) > rest)) continue;
       const ct = twistMove[a2t * 18 + m2], cf = flipMove[a2f * 18 + m2], cs = sliceMove[a2s * 18 + m2];
-      if (TS[ct * 495 + cs] > rest || FS[cf * 495 + cs] > rest || p1dist(ct, cf, cs) > rest) continue;
+      if (rest < 10 && (TS[ct * 495 + cs] > rest || FS[cf * 495 + cs] > rest || p1dist(ct, cf, cs) > rest)) continue;
       nodes++;
       path[depth] = m;
       if (left === 0) {
         // The last phase-1 move must leave the subgroup's moves (a quarter turn of R, F, L or B), else a shorter phase 1 had it.
         if (p !== 1 && f !== 0 && f !== 3) startPhase2(depth + 1, nss, f);
-      } else if (phase1(nt, nf, nss, bt, bf, bs, ct, cf, cs, depth + 1, left, f)) return true;
+      } else if (phase1(nt, nf, nss, ncp, bt, bf, bs, ct, cf, cs, depth + 1, left, f)) return true;
       if (nodes > budget || curD1 > maxLen) return true;
     }
   }
@@ -494,7 +555,7 @@ function search(facelets, vs, cap, nodeBudget) {
       if (h > d1) continue;
       const before = bestVariant === -1 ? null : bestPath;
       if (d1 === 0) startPhase2(0, v0.ss, -1);
-      else phase1(v0.tw, v0.fl, v0.ss, v0.a1t, v0.a1f, v0.a1s, v0.a2t, v0.a2f, v0.a2s, 0, d1, -1);
+      else phase1(v0.tw, v0.fl, v0.ss, v0.cp, v0.a1t, v0.a1f, v0.a1s, v0.a2t, v0.a2f, v0.a2s, 0, d1, -1);
       if (bestPath !== null && bestPath !== before) {
         const cand = toOriginal(vs[bestVariant], bestPath);
         if (solvesIt(facelets, cand) && (found === null || cand.length < found.length)) found = cand;
@@ -525,12 +586,22 @@ if (process.argv.includes('--selftest')) {
   for (let k = 0; k < 200000; k++) {
     const t = rnd(N_TWIST), f = rnd(N_FLIP), sl = rnd(N_SLICE);
     const d = p1dist(t, f, sl);
-    const small = Math.max(TS[t * 495 + sl], FS[f * 495 + sl], Math.min(10, TF[t * 2048 + f]));
+    const small = Math.min(BIG_CAP, Math.max(TS[t * 495 + sl], FS[f * 495 + sl], TF[t * 2048 + f]));
     if (small > d) bad++;
     for (let m = 0; m < 18; m++) if (Math.abs(p1dist(twistMove[t * 18 + m], flipMove[f * 18 + m], sliceMove[sl * 18 + m]) - d) > 1) bad++;
     sumBig += d; sumSmall += small;
   }
-  const hist = new Array(11).fill(0); for (let i = 0; i < BIG.length; i++) hist[BIG[i]]++;
+  let cbad = 0;
+  for (let k = 0; k < 20000; k++) {
+    let cp = 0, t = 0; const len = 1 + rnd(14);
+    for (let i = 0; i < len; i++) { const m = rnd(18); cp = cpMove[cp * 18 + m]; t = twistMove[t * 18 + m]; }
+    const d = cdist(cp, t);
+    if (d > len) cbad++;
+    for (let m = 0; m < 18; m++) if (Math.abs(cdist(cpMove[cp * 18 + m], twistMove[t * 18 + m]) - d) > 1) cbad++;
+  }
+  const chist = new Array(13).fill(0); for (let i = 0; i < CORNERS_DIST.length; i++) chist[Math.min(12, CORNERS_DIST[i])]++;
+  console.log({ cornerClasses: N_CPC, cbad, chist });
+  const hist = new Array(BIG_CAP + 1).fill(0); for (let i = 0; i < BIG.length; i++) hist[BIG[i]]++;
   console.log({ classes: N_FSC, bad, meanBig: sumBig / 200000, meanSmall: sumSmall / 200000, hist });
   process.exit(0);
 }
