@@ -11,8 +11,8 @@ import { join } from 'node:path';
 
 const INPUT = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const TOTAL_BUDGET = 35_000_000; // search nodes for the whole set: a fixed amount of work, never a clock
-const WARM_SHARE = 0.2;          // the share of each cube's nodes the first, unbounded search gets
+const TOTAL_BUDGET = 28_000_000; // search nodes for the whole set: a fixed amount of work, never a clock
+const FULL_MARKS = 14;           // par is at least 14 (scrambles of 16 to 18 moves, less two), so 14 moves always earns full marks
 
 // ---------------------------------------------------------------- geometry
 const FACES = 'URFDLB';
@@ -57,12 +57,19 @@ function turnPerm(face) {
 }
 
 // A facelet string rotated as a whole cube by `rot`, its colours renamed to the faces they now sit on.
+// The facelet and colour maps of each rotation are worked out once, on first use.
+const ROT_MAPS = new Map();
 function rotateFacelets(s, rot) {
-  const out = new Array(54);
-  for (let i = 0; i < 54; i++) {
-    const j = INDEX.get(key(rot(POS[i]), rot(NRM[i])));
-    out[j] = FACES[faceOfNormal(rot(NORMAL[FACES.indexOf(s[i])]))];
+  let r = ROT_MAPS.get(rot);
+  if (!r) {
+    r = {
+      to: Int32Array.from({ length: 54 }, (_, i) => INDEX.get(key(rot(POS[i]), rot(NRM[i])))),
+      colour: [0, 1, 2, 3, 4, 5].map((f) => FACES[faceOfNormal(rot(NORMAL[f]))]),
+    };
+    ROT_MAPS.set(rot, r);
   }
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[r.to[i]] = r.colour[FACES.indexOf(s[i])];
   return out.join('');
 }
 
@@ -222,7 +229,6 @@ function bfs(sizeA, sizeB, moveA, moveB, nMoves, start) {
 }
 const TS = bfs(N_TWIST, N_SLICE, twistMove, sliceMove, 18, SLICE_SOLVED);          // twist x slice
 const FS = bfs(N_FLIP, N_SLICE, flipMove, sliceMove, 18, SLICE_SOLVED);            // flip x slice
-const TF = bfs(N_TWIST, N_FLIP, twistMove, flipMove, 18, 0);                       // twist x flip
 const cpMove2 = new Uint16Array(N_PERM8 * 10);
 for (let p = 0; p < N_PERM8; p++) for (let k = 0; k < 10; k++) cpMove2[p * 10 + k] = cpMove[p * 18 + P2[k]];
 const CS = bfs(N_PERM8, N_PERM4, cpMove2, spMove, 10, 0);                          // corner perm x slice perm
@@ -364,9 +370,20 @@ function buildBig() {
 }
 const BIG = buildBig();
 // The phase-1 distance (exact below 9) of a cube with this twist, flip and slice.
-// FS_KEY packs a flip-slice value's class offset into BIG and its symmetry: one read instead of two.
-const FS_KEY = (() => { const a = new Uint32Array(N_FS); for (let fs = 0; fs < N_FS; fs++) a[fs] = ((FS_CLASS[fs] * N_TWIST) << 4 | FS_SYM[fs]) >>> 0; return a; })();
-const p1dist = (t, f, sl) => { const k = FS_KEY[(sl << 11) | f]; return BIG[(k >>> 4) + TWC[(t << 4) | (k & 15)]]; };
+// FSE packs, for a flip-slice value (slice << 11 | flip), its class (bits 8 and up), its symmetry (bits 4-7) and its
+// flip-slice distance (bits 0-3): one memory read serves both the cheap flip-slice check and the big table.
+const FSE = (() => { const a = new Uint32Array(N_FS); for (let sl = 0; sl < N_SLICE; sl++) for (let f = 0; f < N_FLIP; f++) { const fs = (sl << 11) | f; a[fs] = (FS_CLASS[fs] << 8) | (FS_SYM[fs] << 4) | FS[f * 495 + sl]; } return a; })();
+// COARSE holds the same distances at 2 bits a state, a quarter of BIG's size, so most reads stay in cache:
+// 1, 2 and 3 stand for 7, 8 and 9 (at least 9), and 0 for 6 or less, the few states whose exact value BIG gives.
+const COARSE = (() => {
+  const n = BIG.length, c = new Uint8Array((n + 3) >> 2), code = Uint8Array.from({ length: 256 }, (_, d) => (d > 6 && d <= 9 ? d - 6 : 0));
+  const whole = n >> 2;
+  for (let k = 0, i = 0; k < whole; k++, i += 4) c[k] = code[BIG[i]] | (code[BIG[i + 1]] << 2) | (code[BIG[i + 2]] << 4) | (code[BIG[i + 3]] << 6);
+  for (let i = whole << 2; i < n; i++) c[i >> 2] |= code[BIG[i]] << ((i & 3) << 1);
+  return c;
+})();
+const bigAt = (i) => { const code = (COARSE[i >> 2] >>> ((i & 3) << 1)) & 3; return code === 0 ? BIG[i] : code + 6; };
+const p1dist = (t, f, sl) => { const e = FSE[(sl << 11) | f]; return bigAt((e >>> 8) * N_TWIST + TWC[(t << 4) | ((e >>> 4) & 15)]); };
 
 // ---------------------------------------------------------------- the corner table
 // Distance to solved of the corners alone (permutation x twist), the whole cube's distance being at least that: the
@@ -392,33 +409,65 @@ for (let cp = 0; cp < N_PERM8; cp++) {
   CP_STAB.push(stab);
 }
 const N_CPC = CP_REP.length;
+// Breadth-first from solved. Early levels expand the frontier; once few states are left unreached, each one instead
+// looks for a neighbour on the level just finished, which takes far fewer steps than expanding a large frontier.
 function buildCorners() {
-  const t = new Uint8Array(N_CPC * N_TWIST).fill(255);
+  const n = N_CPC * N_TWIST;
+  const t = new Uint8Array(n).fill(255);
   const rep = Uint16Array.from(CP_REP);
+  const stabAt = new Uint32Array(N_CPC + 1), stabList = [];
+  for (let c = 0; c < N_CPC; c++) { stabAt[c] = stabList.length; stabList.push(...CP_STAB[c]); }
+  stabAt[N_CPC] = stabList.length;
+  const stab = Uint8Array.from(stabList);
   let frontier = new Uint32Array(64), size = 0;
-  const set = (j, d, list) => { if (t[j] !== 255) return list; t[j] = d; if (size === list.length) { const b = new Uint32Array(list.length * 2); b.set(list); list = b; } list[size++] = j; return list; };
   const c0 = CP_CLASS[0];
-  frontier = set(c0 * N_TWIST + TWC[CP_SYM[0]], 0, frontier);
-  for (const s of CP_STAB[c0]) frontier = set(c0 * N_TWIST + TWC[s], 0, frontier);
-  for (let d = 0; size > 0; d++) {
-    const cur = frontier, n = size;
-    let next = new Uint32Array(Math.max(64, n * 8)); size = 0;
-    for (let k = 0; k < n; k++) {
-      const idx = cur[k], c = (idx / N_TWIST) | 0, tw = idx - c * N_TWIST, cp = rep[c];
+  const s0 = c0 * N_TWIST + TWC[CP_SYM[0]];
+  t[s0] = 0; frontier[size++] = s0;
+  for (let q = stabAt[c0]; q < stabAt[c0 + 1]; q++) { const j = c0 * N_TWIST + TWC[stab[q]]; if (t[j] === 255) { t[j] = 0; frontier[size++] = j; } }
+  let reached = size;
+  for (let d = 0; reached < n; d++) {
+    if ((n - reached) < size * 2) {
+      // Backward: every state still unreached that has a neighbour at distance d is at d + 1.
+      let added = 0;
+      for (let j = 0; j < n; j++) {
+        if (t[j] !== 255) continue;
+        const c = (j / N_TWIST) | 0, tw = j - c * N_TWIST, cp = rep[c];
+        for (let m = 0; m < 18; m++) {
+          const ncp = cpMove[cp * 18 + m];
+          if (t[CP_CLASS[ncp] * N_TWIST + TWC[twistMove[tw * 18 + m] * N_SYM + CP_SYM[ncp]]] === d) { t[j] = d + 1; added++; break; }
+        }
+      }
+      if (added === 0) break;
+      reached += added; size = added;
+      continue;
+    }
+    let next = new Uint32Array(Math.max(64, size * 8)), nsize = 0;
+    for (let k = 0; k < size; k++) {
+      const idx = frontier[k], c = (idx / N_TWIST) | 0, tw = idx - c * N_TWIST, cp = rep[c];
       for (let m = 0; m < 18; m++) {
         const ncp = cpMove[cp * 18 + m];
         const nc = CP_CLASS[ncp], ntc = TWC[twistMove[tw * 18 + m] * N_SYM + CP_SYM[ncp]];
         const j = nc * N_TWIST + ntc;
         if (t[j] !== 255) continue;
-        next = set(j, d + 1, next);
-        for (const s of CP_STAB[nc]) next = set(nc * N_TWIST + TWC[ntc * N_SYM + s], d + 1, next);
+        t[j] = d + 1;
+        if (nsize === next.length) { const b = new Uint32Array(next.length * 2); b.set(next); next = b; }
+        next[nsize++] = j;
+        for (let q = stabAt[nc], e = stabAt[nc + 1]; q < e; q++) {
+          const j2 = nc * N_TWIST + TWC[ntc * N_SYM + stab[q]];
+          if (t[j2] !== 255) continue;
+          t[j2] = d + 1;
+          if (nsize === next.length) { const b = new Uint32Array(next.length * 2); b.set(next); next = b; }
+          next[nsize++] = j2;
+        }
       }
     }
-    frontier = next;
+    frontier = next; size = nsize; reached += nsize;
   }
   return t;
 }
 const CORNERS_DIST = buildCorners();
+// The largest distance in the two small phase-1 tables used as cheap pre-checks.
+const SMALL_MAX = (() => { let m = 0; for (const t of [TS, FS]) for (let i = 0; i < t.length; i++) if (t[i] > m) m = t[i]; return m; })();
 const CP_KEY = (() => { const a = new Uint32Array(N_PERM8); for (let cp = 0; cp < N_PERM8; cp++) a[cp] = (CP_CLASS[cp] * N_TWIST) << 4 | CP_SYM[cp]; return a; })();
 const cdist = (cp, t) => { const k = CP_KEY[cp]; return CORNERS_DIST[(k >>> 4) + TWC[(t << 4) | (k & 15)]]; };
 
@@ -459,6 +508,7 @@ function startPhase2(d1, ss, lastFace) {
       bestPath = Array.from(path.subarray(0, bestLen));
       bestVariant = variant;
       maxLen = bestLen - 1;
+      if (bestLen <= FULL_MARKS) budget = 0; // no shorter answer can score more: stop and leave the nodes to the next cubes
       return;
     }
     if (nodes > budget) return;
@@ -468,30 +518,59 @@ function startPhase2(d1, ss, lastFace) {
 // Phase 1 for the variant's own axis. (a1t, a1f, a1s) and (a2t, a2f, a2s) are the same cube's phase-1 coordinates
 // seen along the other two axes: each one's phase-1 distance is also a lower bound on the moves the whole solution
 // still needs, so they prune against the total length bound.
-function phase1(tw, fl, ss, cp, a1t, a1f, a1s, a2t, a2f, a2s, depth, togo, lastFace) {
+// ud, cd, xd, yd are upper bounds on this node's own-axis, corner and other-axis distances. One move changes a
+// distance by at most one, so when the parent's bound plus one is already within the limit, no child can be pruned
+// by that table and its lookup (a likely cache miss) is skipped: the search visits exactly the same nodes.
+function phase1(tw, fl, ss, cp, a1t, a1f, a1s, a2t, a2f, a2s, depth, togo, lastFace, ud, cd, xd, yd) {
   const rest = maxLen - depth - 1;
+  const left = togo - 1;
+  const uc = ud < BIG_CAP ? ud + 1 : BIG_CAP, xc = xd < BIG_CAP ? xd + 1 : BIG_CAP, yc = yd < BIG_CAP ? yd + 1 : BIG_CAP;
+  const cc = cd + 1;
+  const needU = uc > left, needUS = left < SMALL_MAX && (uc === BIG_CAP || uc > left);
+  const needC = cc > rest;
+  const needX = xc > rest, needXS = rest < SMALL_MAX && (xc === BIG_CAP || xc > rest);
+  const needY = yc > rest, needYS = rest < SMALL_MAX && (yc === BIG_CAP || yc > rest);
   for (let f = 0; f < 6; f++) {
     if (f === lastFace || f === lastFace - 3) continue;
     for (let p = 0; p < 3; p++) {
       const m = f * 3 + p;
       const nt = twistMove[tw * 18 + m], nf = flipMove[fl * 18 + m], nss = ssMove[ss * 18 + m];
       const sl = (nss / 24) | 0;
-      const left = togo - 1;
-      if (TS[nt * 495 + sl] > left || FS[nf * 495 + sl] > left || p1dist(nt, nf, sl) > left) continue;
+      let nud = uc;
+      if (left === 0) {
+        if (nt !== 0 || nf !== 0 || sl !== SLICE_SOLVED) continue;
+        nud = 0;
+      } else {
+        if (needUS || needU) {
+          const e = FSE[(sl << 11) | nf];
+          if (needUS && ((e & 15) > left || TS[nt * 495 + sl] > left)) continue;
+          if (needU) { nud = bigAt((e >>> 8) * N_TWIST + TWC[(nt << 4) | ((e >>> 4) & 15)]); if (nud > left) continue; }
+        }
+      }
       const ncp = cpMove[cp * 18 + m];
-      if (cdist(ncp, nt) > rest) continue;
+      let ncd = cc;
+      if (needC) { ncd = cdist(ncp, nt); if (ncd > rest) continue; }
       const m1 = AXIS1[m], m2 = AXIS2[m];
       const bt = twistMove[a1t * 18 + m1], bf = flipMove[a1f * 18 + m1], bs = sliceMove[a1s * 18 + m1];
-      // No bound reaches 10, so with 10 or more moves to spare the other axes cannot prune: skip their lookups.
-      if (rest < 10 && (TS[bt * 495 + bs] > rest || FS[bf * 495 + bs] > rest || p1dist(bt, bf, bs) > rest)) continue;
+      let nxd = xc;
+      if (needXS || needX) {
+        const e = FSE[(bs << 11) | bf];
+        if (needXS && ((e & 15) > rest || TS[bt * 495 + bs] > rest)) continue;
+        if (needX) { nxd = bigAt((e >>> 8) * N_TWIST + TWC[(bt << 4) | ((e >>> 4) & 15)]); if (nxd > rest) continue; }
+      }
       const ct = twistMove[a2t * 18 + m2], cf = flipMove[a2f * 18 + m2], cs = sliceMove[a2s * 18 + m2];
-      if (rest < 10 && (TS[ct * 495 + cs] > rest || FS[cf * 495 + cs] > rest || p1dist(ct, cf, cs) > rest)) continue;
+      let nyd = yc;
+      if (needYS || needY) {
+        const e = FSE[(cs << 11) | cf];
+        if (needYS && ((e & 15) > rest || TS[ct * 495 + cs] > rest)) continue;
+        if (needY) { nyd = bigAt((e >>> 8) * N_TWIST + TWC[(ct << 4) | ((e >>> 4) & 15)]); if (nyd > rest) continue; }
+      }
       nodes++;
       path[depth] = m;
       if (left === 0) {
         // The last phase-1 move must leave the subgroup's moves (a quarter turn of R, F, L or B), else a shorter phase 1 had it.
         if (p !== 1 && f !== 0 && f !== 3) startPhase2(depth + 1, nss, f);
-      } else if (phase1(nt, nf, nss, ncp, bt, bf, bs, ct, cf, cs, depth + 1, left, f)) return true;
+      } else if (phase1(nt, nf, nss, ncp, bt, bf, bs, ct, cf, cs, depth + 1, left, f, nud, ncd, nxd, nyd)) return true;
       if (nodes > budget || curD1 > maxLen) return true;
     }
   }
@@ -555,7 +634,7 @@ function search(facelets, vs, cap, nodeBudget) {
       if (h > d1) continue;
       const before = bestVariant === -1 ? null : bestPath;
       if (d1 === 0) startPhase2(0, v0.ss, -1);
-      else phase1(v0.tw, v0.fl, v0.ss, v0.cp, v0.a1t, v0.a1f, v0.a1s, v0.a2t, v0.a2f, v0.a2s, 0, d1, -1);
+      else phase1(v0.tw, v0.fl, v0.ss, v0.cp, v0.a1t, v0.a1f, v0.a1s, v0.a2t, v0.a2f, v0.a2s, 0, d1, -1, h, cdist(v0.cp, v0.tw), p1dist(v0.a1t, v0.a1f, v0.a1s), p1dist(v0.a2t, v0.a2f, v0.a2s));
       if (bestPath !== null && bestPath !== before) {
         const cand = toOriginal(vs[bestVariant], bestPath);
         if (solvesIt(facelets, cand) && (found === null || cand.length < found.length)) found = cand;
@@ -565,23 +644,18 @@ function search(facelets, vs, cap, nodeBudget) {
   return found;
 }
 
-// Every cube of this contest is a scramble of at most 18 moves, so a solution of 18 or fewer exists: after a short
-// search that secures some answer, the main search starts with its bound at 18, which prunes far harder.
+// One search whose length bound starts loose and tightens with every solution it finds, so a first answer comes at
+// once and the rest of the budget goes to shorter ones.
 function solve(facelets, nodeBudget) {
   if (facelets === SOLVED) return [];
-  const vs = prepare(facelets);
-  const warm = Math.floor(nodeBudget * WARM_SHARE);
-  let found = search(facelets, vs, 30, warm);
-  const cap = Math.min(18, found ? found.length - 1 : 18);
-  const better = search(facelets, vs, cap, nodeBudget - warm);
-  if (better && (!found || better.length < found.length)) found = better;
-  return found;
+  return search(facelets, prepare(facelets), 30, nodeBudget);
 }
 
 // ---------------------------------------------------------------- self test (node main.ts --selftest)
 if (process.argv.includes('--selftest')) {
   let seed = 12345;
   const rnd = (n) => { seed = (seed * 1103515245 + 12345) >>> 0; return seed % n; };
+  const TF = bfs(N_TWIST, N_FLIP, twistMove, flipMove, 18, 0); // twist x flip, for this check alone
   let bad = 0, sumBig = 0, sumSmall = 0;
   for (let k = 0; k < 200000; k++) {
     const t = rnd(N_TWIST), f = rnd(N_FLIP), sl = rnd(N_SLICE);
@@ -608,16 +682,21 @@ if (process.argv.includes('--selftest')) {
 
 // ---------------------------------------------------------------- main
 const ids = readdirSync(INPUT).filter((d) => /^i\d+$/.test(d)).sort();
-const perCube = Math.floor(TOTAL_BUDGET / Math.max(1, ids.length));
-for (const id of ids) {
+// Each cube gets an equal share of the nodes not yet spent, so what a cube leaves unused goes to the ones after it.
+let spent = 0;
+for (let k = 0; k < ids.length; k++) {
+  const id = ids[k];
   let text = '';
+  nodes = 0;
   try {
     const s = readFileSync(join(INPUT, id, 'cube.txt'), 'utf8').trim();
-    const moves = cubieFromFacelets(s) ? solve(s, perCube) : null;
+    const share = Math.max(1_000_000, Math.floor((TOTAL_BUDGET - spent) / (ids.length - k)));
+    const moves = cubieFromFacelets(s) ? solve(s, share) : null;
     if (moves) text = moves.map((m) => FACES[Math.floor(m / 3)] + ['', '2', "'"][m % 3]).join(' ');
   } catch (e) {
     text = '';
   }
+  spent += nodes;
   mkdirSync(join(OUTPUT, id), { recursive: true });
   writeFileSync(join(OUTPUT, id, 'solution.txt'), text + '\n');
 }
