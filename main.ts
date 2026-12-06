@@ -11,7 +11,7 @@ import { join } from 'node:path';
 
 const INPUT = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const TOTAL_BUDGET = 52_000_000; // search nodes for the whole set: a fixed amount of work, never a clock
+const TOTAL_BUDGET = 38_000_000; // search nodes for the whole set: a fixed amount of work, never a clock
 const WARM_SHARE = 0.2;          // the share of each cube's nodes the first, unbounded search gets
 
 // ---------------------------------------------------------------- geometry
@@ -311,44 +311,57 @@ for (let fs = 0; fs < N_FS; fs++) {
   FS_STAB.push(stab.length ? stab : null);
 }
 const N_FSC = FS_REP.length;
-const BIG = new Uint8Array(N_FSC * N_TWIST).fill(10);
-{
-  const at = (fs, t) => FS_CLASS[fs] * N_TWIST + TWC[t * N_SYM + FS_SYM[fs]];
-  let frontier = new Uint32Array(1 << 16), size = 0;
-  const push = (arr, n, v) => { if (n === arr.length) { const b = new Uint32Array(arr.length * 2); b.set(arr); arr = b; } arr[n] = v; return arr; };
-  const start = at(SLICE_SOLVED * 2048, 0);
-  BIG[start] = 0; frontier[size++] = start;
-  const solvedClass = FS_CLASS[SLICE_SOLVED * 2048];
-  if (FS_STAB[solvedClass]) for (const s of FS_STAB[solvedClass]) { const j = solvedClass * N_TWIST + TWC[0 * N_SYM + s]; if (BIG[j] === 10) { BIG[j] = 0; frontier = push(frontier, size, j); size++; } }
+// Built inside a function so the engine optimizes the hot loop (top-level code runs far slower).
+function buildBig() {
+  const big = new Uint8Array(N_FSC * N_TWIST).fill(10);
+  const rep = Uint32Array.from(FS_REP);
+  // Stabilizer symmetries flattened: class c's list is STAB_LIST[STAB_AT[c] .. STAB_AT[c + 1]).
+  const stabAt = new Uint32Array(N_FSC + 1), stabList = [];
+  for (let c = 0; c < N_FSC; c++) { stabAt[c] = stabList.length; if (FS_STAB[c]) stabList.push(...FS_STAB[c]); }
+  stabAt[N_FSC] = stabList.length;
+  const stab = Uint8Array.from(stabList);
+  let frontier = new Uint32Array(64), size = 0;
+  const c0 = FS_CLASS[SLICE_SOLVED * 2048];
+  const s0 = c0 * N_TWIST + TWC[FS_SYM[SLICE_SOLVED * 2048]];
+  big[s0] = 0; frontier[size++] = s0;
+  for (let k = stabAt[c0]; k < stabAt[c0 + 1]; k++) { const j = c0 * N_TWIST + TWC[stab[k]]; if (big[j] === 10) { big[j] = 0; frontier[size++] = j; } }
   for (let d = 0; d < 9; d++) {
-    let next = new Uint32Array(Math.max(1 << 16, size * 14)), nsize = 0;
+    const keep = d + 1 < 9;
+    let next = new Uint32Array(keep ? Math.max(64, size * 16) : 0), nsize = 0;
     for (let k = 0; k < size; k++) {
       const idx = frontier[k];
       const c = (idx / N_TWIST) | 0, t = idx - c * N_TWIST;
-      const fs = FS_REP[c], flip = fs & 2047, slice = fs >> 11;
+      const fs = rep[c], flip = fs & 2047, slice = fs >> 11;
       for (let m = 0; m < 18; m++) {
         const nfs = sliceMove[slice * 18 + m] * 2048 + flipMove[flip * 18 + m];
-        const nt = twistMove[t * 18 + m];
         const nc = FS_CLASS[nfs];
-        const ntc = TWC[nt * N_SYM + FS_SYM[nfs]];
+        const ntc = TWC[twistMove[t * 18 + m] * N_SYM + FS_SYM[nfs]];
         const j = nc * N_TWIST + ntc;
-        if (BIG[j] !== 10) continue;
-        BIG[j] = d + 1;
-        if (d + 1 < 9) { next = push(next, nsize, j); nsize++; }
-        const stab = FS_STAB[nc];
-        if (stab !== null) for (const s of stab) {
-          const j2 = nc * N_TWIST + TWC[ntc * N_SYM + s];
-          if (BIG[j2] === 10) { BIG[j2] = d + 1; if (d + 1 < 9) { next = push(next, nsize, j2); nsize++; } }
+        if (big[j] !== 10) continue;
+        big[j] = d + 1;
+        if (keep) {
+          if (nsize === next.length) { const b = new Uint32Array(next.length * 2); b.set(next); next = b; }
+          next[nsize++] = j;
+        }
+        for (let q = stabAt[nc], e = stabAt[nc + 1]; q < e; q++) {
+          const j2 = nc * N_TWIST + TWC[ntc * N_SYM + stab[q]];
+          if (big[j2] !== 10) continue;
+          big[j2] = d + 1;
+          if (keep) {
+            if (nsize === next.length) { const b = new Uint32Array(next.length * 2); b.set(next); next = b; }
+            next[nsize++] = j2;
+          }
         }
       }
     }
     frontier = next; size = nsize;
   }
+  return big;
 }
+const BIG = buildBig();
 // The phase-1 distance (exact below 10) of a cube with this twist, flip and slice.
 // FS_KEY packs a flip-slice value's class offset into BIG and its symmetry: one read instead of two.
-const FS_KEY = new Uint32Array(N_FS);
-for (let fs = 0; fs < N_FS; fs++) FS_KEY[fs] = ((FS_CLASS[fs] * N_TWIST) << 4 | FS_SYM[fs]) >>> 0;
+const FS_KEY = (() => { const a = new Uint32Array(N_FS); for (let fs = 0; fs < N_FS; fs++) a[fs] = ((FS_CLASS[fs] * N_TWIST) << 4 | FS_SYM[fs]) >>> 0; return a; })();
 const p1dist = (t, f, sl) => { const k = FS_KEY[(sl << 11) | f]; return BIG[(k >>> 4) + TWC[(t << 4) | (k & 15)]]; };
 
 // ---------------------------------------------------------------- search
