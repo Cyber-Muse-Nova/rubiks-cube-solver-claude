@@ -11,7 +11,7 @@ import { join } from 'node:path';
 
 const INPUT = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const TOTAL_BUDGET = 38_000_000; // search nodes for the whole set: a fixed amount of work, never a clock
+const TOTAL_BUDGET = 30_000_000; // search nodes for the whole set: a fixed amount of work, never a clock
 const WARM_SHARE = 0.2;          // the share of each cube's nodes the first, unbounded search gets
 
 // ---------------------------------------------------------------- geometry
